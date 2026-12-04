@@ -1,0 +1,12 @@
+[project]
+name = "kingspan-sc-compute"
+version = "0.1.0"
+description = "Stateless compute service: OR-Tools optimization, SimPy simulation, demand forecasting, geospatial analysis"
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]

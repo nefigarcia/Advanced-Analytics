@@ -1,0 +1,18 @@
+# Local development: ONLY the stateless Python compute service runs in Docker.
+# Next.js runs natively (`npm run dev`) and Postgres is managed Prisma Postgres.
+#
+# COMPUTE_API_KEY is read from the root .env (shared with Next.js).
+services:
+  compute:
+    build:
+      context: ./backend
+      target: runtime
+    image: kingspan-sc-compute:local
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+      COMPUTE_API_KEY: ${COMPUTE_API_KEY:?Set COMPUTE_API_KEY in .env (see .env.example)}
+      WEB_CONCURRENCY: ${COMPUTE_WORKERS:-2}
+      MAX_SOLVER_SECONDS: ${MAX_SOLVER_SECONDS:-600}
+    restart: unless-stopped

@@ -1,0 +1,595 @@
+// Kingspan Supply Chain Intelligence — Prisma schema (Prisma ORM 7.x)
+//
+// Connection URLs live in prisma.config.ts (CLI) and lib/prisma.ts (runtime).
+// Migrations are applied with `prisma migrate deploy` only — never `migrate reset`
+// or `db push --force-reset`: the managed database may be shared.
+//
+// Units convention (stored explicitly on records where ambiguous):
+//   quantities: short tons (US)   distances: statute miles   money: USD
+
+generator client {
+  provider = "prisma-client"
+  output   = "../lib/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+
+enum FacilityStatus {
+  EXISTING
+  CANDIDATE
+  CLOSED
+}
+
+/// Where a record came from. Analytics surface this so synthetic data is never
+/// mistaken for verified Kingspan data.
+enum DataProvenance {
+  SYNTHETIC
+  SAP_DATASPHERE
+  MANUAL
+  IMPORT
+}
+
+enum TransportMode {
+  TRUCK_FTL
+  TRUCK_LTL
+  RAIL
+  INTERMODAL
+}
+
+enum LegType {
+  INBOUND // plant -> warehouse
+  OUTBOUND // warehouse -> customer demand region
+}
+
+enum ScenarioType {
+  BASELINE
+  NEW_WAREHOUSE
+  DEMAND_GROWTH
+  FREIGHT_INFLATION
+  CAPACITY_REDUCTION
+  OPTIMIZED_EXPANSION
+  CUSTOM
+}
+
+enum ScenarioStatus {
+  DRAFT
+  READY
+  ARCHIVED
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  SUCCEEDED
+  FAILED
+  TIMED_OUT
+}
+
+enum DataSourceType {
+  SAP_DATASPHERE
+  CSV_UPLOAD
+  SYNTHETIC
+}
+
+// ---------------------------------------------------------------------------
+// Master data
+// ---------------------------------------------------------------------------
+
+model FacilityType {
+  id          String     @id @default(cuid())
+  code        String     @unique // PLANT, WAREHOUSE, CANDIDATE_WAREHOUSE, CROSS_DOCK
+  name        String
+  description String?
+  /// true for nodes that can ship to customers (warehouses / cross-docks)
+  isDistribution Boolean  @default(false)
+  /// true for nodes that produce product (plants)
+  isProduction   Boolean  @default(false)
+  facilities  Facility[]
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+}
+
+model Facility {
+  id             String         @id @default(cuid())
+  code           String         @unique
+  name           String
+  facilityTypeId String
+  facilityType   FacilityType   @relation(fields: [facilityTypeId], references: [id])
+  status         FacilityStatus
+  city           String
+  state          String         @db.VarChar(2)
+  latitude       Float
+  longitude      Float
+  /// Existing facility that the optimizer may not close.
+  mustRemainOpen Boolean        @default(false)
+  provenance     DataProvenance @default(SYNTHETIC)
+  notes          String?
+
+  costs         FacilityCost[]
+  capacities    FacilityCapacity[]
+  products      FacilityProduct[]
+  inventories   Inventory[]
+  outboundLanes TransportationLane[] @relation("LaneOrigin")
+  inboundLanes  TransportationLane[] @relation("LaneDestinationFacility")
+  allocations   OptimizationAllocation[] @relation("AllocationOrigin")
+  simulationRuns SimulationRun[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([facilityTypeId])
+  @@index([status])
+}
+
+model Product {
+  id            String         @id @default(cuid())
+  sku           String         @unique
+  name          String
+  family        String
+  unitOfMeasure String         @default("ton")
+  /// Inventory value used for carrying cost, USD per ton.
+  unitValueUsdPerTon Float
+  /// Average tons per pallet, used to convert throughput for simulation.
+  tonsPerPallet Float          @default(0.9)
+  provenance    DataProvenance @default(SYNTHETIC)
+
+  demands           Demand[]
+  facilityProducts  FacilityProduct[]
+  capacities        FacilityCapacity[]
+  inventories       Inventory[]
+  forecastResults   ForecastResult[]
+  allocations       OptimizationAllocation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// Customer demand region (metro-area aggregation point).
+model CustomerLocation {
+  id         String         @id @default(cuid())
+  code       String         @unique
+  name       String
+  region     String // census-style sales region, e.g. "Southeast"
+  city       String
+  state      String         @db.VarChar(2)
+  latitude   Float
+  longitude  Float
+  provenance DataProvenance @default(SYNTHETIC)
+
+  demands         Demand[]
+  inboundLanes    TransportationLane[] @relation("LaneDestinationCustomer")
+  forecastResults ForecastResult[]
+  allocations     OptimizationAllocation[] @relation("AllocationDestination")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([region])
+}
+
+/// Monthly demand history, short tons.
+model Demand {
+  id                 String           @id @default(cuid())
+  customerLocationId String
+  customerLocation   CustomerLocation @relation(fields: [customerLocationId], references: [id], onDelete: Cascade)
+  productId          String
+  product            Product          @relation(fields: [productId], references: [id], onDelete: Cascade)
+  /// First day of the month (UTC).
+  periodStart        DateTime         @db.Date
+  quantityTons       Float
+  provenance         DataProvenance   @default(SYNTHETIC)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([customerLocationId, productId, periodStart])
+  @@index([periodStart])
+  @@index([productId, periodStart])
+}
+
+/// Which products a facility can stock/ship (warehouses) or produce (plants).
+model FacilityProduct {
+  id         String   @id @default(cuid())
+  facilityId String
+  facility   Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  productId  String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([facilityId, productId])
+}
+
+// ---------------------------------------------------------------------------
+// Transportation
+// ---------------------------------------------------------------------------
+
+/// Explicit lane definitions. Lanes not listed are allowed with the default
+/// freight rate for their leg/mode; a lane with isAllowed=false is a
+/// transportation restriction; a lane with a FreightRate is a rate override.
+model TransportationLane {
+  id                       String            @id @default(cuid())
+  code                     String            @unique
+  originFacilityId         String
+  originFacility           Facility          @relation("LaneOrigin", fields: [originFacilityId], references: [id], onDelete: Cascade)
+  destinationFacilityId    String?
+  destinationFacility      Facility?         @relation("LaneDestinationFacility", fields: [destinationFacilityId], references: [id], onDelete: Cascade)
+  destinationCustomerId    String?
+  destinationCustomer      CustomerLocation? @relation("LaneDestinationCustomer", fields: [destinationCustomerId], references: [id], onDelete: Cascade)
+  legType                  LegType
+  mode                     TransportMode     @default(TRUCK_FTL)
+  isAllowed                Boolean           @default(true)
+  /// Optional measured distance; otherwise computed (great-circle × circuity).
+  distanceMilesOverride    Float?
+  transitDaysOverride      Float?
+  notes                    String?
+  provenance               DataProvenance    @default(SYNTHETIC)
+
+  freightRates FreightRate[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([originFacilityId])
+  @@index([destinationFacilityId])
+  @@index([destinationCustomerId])
+}
+
+/// Freight tariffs. laneId = null → default rate for (legType, mode).
+model FreightRate {
+  id                String              @id @default(cuid())
+  code              String              @unique
+  laneId            String?
+  lane              TransportationLane? @relation(fields: [laneId], references: [id], onDelete: Cascade)
+  legType           LegType
+  mode              TransportMode       @default(TRUCK_FTL)
+  ratePerTonMileUsd Float
+  /// Fixed cost per ton independent of distance (loading, accessorials).
+  fixedPerTonUsd    Float               @default(0)
+  fuelSurchargePct  Float               @default(0)
+  effectiveFrom     DateTime            @db.Date
+  effectiveTo       DateTime?           @db.Date
+  provenance        DataProvenance      @default(SYNTHETIC)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([legType, mode, effectiveFrom])
+  @@index([laneId])
+}
+
+// ---------------------------------------------------------------------------
+// Facility economics & capacity (effective-dated)
+// ---------------------------------------------------------------------------
+
+model FacilityCost {
+  id                     String   @id @default(cuid())
+  facilityId             String
+  facility               Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  /// Annual fixed operating cost when open (lease, staff, overhead), USD/yr.
+  fixedAnnualCostUsd     Float
+  /// Variable handling cost, USD per ton throughput.
+  handlingCostPerTonUsd  Float
+  /// One-time capital investment to open (candidates), USD.
+  openingCapexUsd        Float    @default(0)
+  /// One-time cost to close (existing), USD.
+  closingCostUsd         Float    @default(0)
+  effectiveFrom          DateTime @db.Date
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([facilityId, effectiveFrom])
+}
+
+/// productId = null → total facility capacity; productId set → product-specific
+/// limit (e.g. plant production capacity for that product).
+model FacilityCapacity {
+  id                    String   @id @default(cuid())
+  facilityId            String
+  facility              Facility @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  productId             String?
+  product               Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  throughputTonsPerYear Float
+  /// Static storage capacity (tons on hand); null = not modelled.
+  storageTons           Float?
+  dockDoors             Int?
+  effectiveFrom         DateTime @db.Date
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([facilityId, productId, effectiveFrom])
+}
+
+model Inventory {
+  id               String         @id @default(cuid())
+  facilityId       String
+  facility         Facility       @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  productId        String
+  product          Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  asOfDate         DateTime       @db.Date
+  onHandTons       Float
+  safetyStockTons  Float          @default(0)
+  /// Target days of cover used by the storage / carrying-cost model.
+  targetDaysOfCover Float         @default(21)
+  provenance       DataProvenance @default(SYNTHETIC)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([facilityId, productId, asOfDate])
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+// ---------------------------------------------------------------------------
+
+model Scenario {
+  id          String         @id @default(cuid())
+  /// Stable key for seeded example scenarios (null for user scenarios).
+  slug        String?        @unique
+  name        String
+  description String?
+  type        ScenarioType   @default(CUSTOM)
+  status      ScenarioStatus @default(DRAFT)
+  isExample   Boolean        @default(false)
+
+  parameters     ScenarioParameter[]
+  optimizationRuns OptimizationRun[]
+  simulationRuns SimulationRun[]
+  forecastRuns   ForecastRun[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+}
+
+/// One typed parameter per row; schema enforced by lib/validations/scenario.ts.
+model ScenarioParameter {
+  id         String   @id @default(cuid())
+  scenarioId String
+  scenario   Scenario @relation(fields: [scenarioId], references: [id], onDelete: Cascade)
+  key        String
+  value      Json
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([scenarioId, key])
+}
+
+// ---------------------------------------------------------------------------
+// Optimization
+// ---------------------------------------------------------------------------
+
+model OptimizationRun {
+  id           String    @id @default(cuid())
+  scenarioId   String
+  scenario     Scenario  @relation(fields: [scenarioId], references: [id], onDelete: Cascade)
+  status       RunStatus @default(QUEUED)
+
+  /// Solver-reported status: OPTIMAL, FEASIBLE, INFEASIBLE, UNBOUNDED, ABNORMAL, NOT_SOLVED
+  solverStatus   String?
+  solverName     String?
+  isOptimal      Boolean?
+  objectiveValueUsd Float?
+  bestBoundUsd   Float?
+  relativeGap    Float?
+  solveTimeMs    Int?
+
+  totalAnnualCostUsd Float?
+  /// { fixed, annualizedCapex, inboundTransport, outboundTransport, handling, inventoryCarrying, unmetPenalty }
+  costBreakdown  Json?
+  /// fulfillment %, utilisation, service %, avg distance, investment, ...
+  kpis           Json?
+  /// per-facility results (open/closed, throughput, utilisation, costs)
+  facilityResults Json?
+  /// unmet demand by customer/product
+  unmetDemand    Json?
+  warnings       Json?
+  errorMessage   String?
+
+  /// Exact payload sent to the compute service — makes the run reproducible
+  /// even if master data changes later.
+  inputSnapshot  Json
+  /// Resolved scenario parameters at submission time.
+  parameterSnapshot Json
+  inputHash      String
+  computeVersion String?
+
+  queuedAt    DateTime  @default(now())
+  startedAt   DateTime?
+  completedAt DateTime?
+  /// After this instant a non-terminal run is considered TIMED_OUT.
+  timeoutAt   DateTime
+
+  allocations OptimizationAllocation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([scenarioId, createdAt])
+  @@index([status])
+}
+
+/// Solver flow decision. Codes are denormalised so the record survives
+/// master-data changes; FKs are nulled (not cascaded) if masters are deleted.
+model OptimizationAllocation {
+  id        String          @id @default(cuid())
+  runId     String
+  run       OptimizationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  legType   LegType
+
+  originFacilityId String?
+  originFacility   Facility?         @relation("AllocationOrigin", fields: [originFacilityId], references: [id], onDelete: SetNull)
+  originCode       String
+  /// Warehouse code for INBOUND legs; customer code for OUTBOUND legs.
+  destinationCode  String
+  destinationCustomerId String?
+  destinationCustomer   CustomerLocation? @relation("AllocationDestination", fields: [destinationCustomerId], references: [id], onDelete: SetNull)
+  productId   String?
+  product     Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productSku  String
+
+  quantityTons       Float
+  distanceMiles      Float
+  transitDays        Float
+  transportCostUsd   Float
+
+  createdAt DateTime @default(now())
+
+  @@index([runId, legType])
+  @@index([originCode])
+}
+
+// ---------------------------------------------------------------------------
+// Simulation
+// ---------------------------------------------------------------------------
+
+model SimulationRun {
+  id         String    @id @default(cuid())
+  scenarioId String?
+  scenario   Scenario? @relation(fields: [scenarioId], references: [id], onDelete: SetNull)
+  facilityId String?
+  facility   Facility? @relation(fields: [facilityId], references: [id], onDelete: SetNull)
+  facilityCode String?
+  name       String?
+  status     RunStatus @default(QUEUED)
+
+  /// Full parameter set sent to the compute service (reproducible with seeds).
+  parameters      Json
+  replications    Int
+  baseSeed        Int
+  confidenceLevel Float
+  /// Aggregated metrics: mean, std, CI per metric.
+  summary    Json?
+  /// Time series (first replication) for charting.
+  timeSeries Json?
+  warnings   Json?
+  errorMessage String?
+  computeVersion String?
+  runtimeMs  Int?
+
+  queuedAt    DateTime  @default(now())
+  startedAt   DateTime?
+  completedAt DateTime?
+  timeoutAt   DateTime
+
+  results SimulationResult[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([scenarioId, createdAt])
+  @@index([status])
+}
+
+/// Metrics of a single replication.
+model SimulationResult {
+  id          String        @id @default(cuid())
+  runId       String
+  run         SimulationRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+  replication Int
+  seed        Int
+  metrics     Json
+
+  createdAt DateTime @default(now())
+
+  @@unique([runId, replication])
+}
+
+// ---------------------------------------------------------------------------
+// Forecasting
+// ---------------------------------------------------------------------------
+
+model ForecastRun {
+  id            String    @id @default(cuid())
+  scenarioId    String?
+  scenario      Scenario? @relation(fields: [scenarioId], references: [id], onDelete: SetNull)
+  name          String?
+  status        RunStatus @default(QUEUED)
+  horizonMonths Int
+  method        String // auto | seasonal_naive | holt_winters | ...
+  annualGrowthPct Float   @default(0)
+  intervalLevel Float     @default(0.8)
+  holdoutMonths Int
+  parameters    Json
+  /// Aggregate validation metrics per method and the chosen method mix.
+  validation    Json?
+  summary       Json?
+  warnings      Json?
+  errorMessage  String?
+  inputHash     String
+  computeVersion String?
+  runtimeMs     Int?
+
+  queuedAt    DateTime  @default(now())
+  startedAt   DateTime?
+  completedAt DateTime?
+  timeoutAt   DateTime
+
+  results ForecastResult[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ForecastResult {
+  id                 String            @id @default(cuid())
+  runId              String
+  run                ForecastRun       @relation(fields: [runId], references: [id], onDelete: Cascade)
+  customerLocationId String?
+  customerLocation   CustomerLocation? @relation(fields: [customerLocationId], references: [id], onDelete: SetNull)
+  customerCode       String
+  productId          String?
+  product            Product?          @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productSku         String
+  periodStart        DateTime          @db.Date
+  forecastTons       Float
+  lowerTons          Float
+  upperTons          Float
+  method             String
+
+  @@unique([runId, customerCode, productSku, periodStart])
+  @@index([runId, periodStart])
+}
+
+// ---------------------------------------------------------------------------
+// Integration configuration (no secrets stored — credentials live in env)
+// ---------------------------------------------------------------------------
+
+model DataSourceConfiguration {
+  id          String         @id @default(cuid())
+  name        String         @unique
+  sourceType  DataSourceType
+  enabled     Boolean        @default(false)
+  /// Datasphere space / technical name of the analytical model.
+  spaceId     String?
+  assetName   String?
+  /// Target entity in this app: DEMAND, CUSTOMER_LOCATION, FACILITY, INVENTORY, ...
+  targetEntity String
+  /// Explicit source-field -> target-field mapping, validated before ingest.
+  fieldMappings Json?
+  /// Cached $metadata inspection result.
+  metadataCache Json?
+  pageSize      Int     @default(5000)
+  lastInspectedAt DateTime?
+  lastSyncAt      DateTime?
+  lastSyncStatus  String?
+  lastSyncMessage String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
