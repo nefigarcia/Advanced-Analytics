@@ -23,6 +23,10 @@ export type Layers = { plants: boolean; existing: boolean; candidates: boolean; 
 
 export type Selection = { kind: "facility"; code: string } | { kind: "customer"; code: string } | null;
 
+// MapLibre 6 resolves its worker next to its own module, which does not exist
+// after bundling; serve it from /public (copied on install).
+maplibregl.setWorkerUrl("/maplibre/maplibre-gl-worker.mjs");
+
 const STYLE_LIGHT = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json";
 const STYLE_DARK = "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json";
 
